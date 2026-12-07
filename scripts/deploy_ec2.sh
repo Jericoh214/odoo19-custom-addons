@@ -24,10 +24,11 @@ MODE=""
 DRY_RUN=false
 FORCE_SYNC=false
 NO_GIT_PULL=false
+CLI_DB_NAME=""
 
 usage() {
     cat <<EOF
-Uso: $0 (--remote | --on-ec2) [--sync] [--dry-run] [--env RUTA_ENV]
+Uso: $0 (--remote | --on-ec2) [--db NOMBRE_BD | --all-dbs] [--sync] [--dry-run] [--env RUTA_ENV]
 
 Modos:
   --remote       Desde tu PC local: se conecta por SSH a EC2, autodetecta la
@@ -36,6 +37,8 @@ Modos:
                  instalación automática de módulos dentro del servidor EC2.
 
 Opciones:
+  --db NOMBRE    Especifica una BD o varias separadas por coma (ej. --db bd1,bd2).
+  --all-dbs      Actualiza todas las bases de datos Odoo encontradas en EC2.
   --sync         (Con --remote) Sube los módulos locales directo por SSH/rsync
                  sin necesidad de hacer git push/pull desde GitHub.
   --no-git-pull  (Con --on-ec2) Omite git pull (usado automáticamente con --sync).
@@ -51,6 +54,8 @@ while [[ $# -gt 0 ]]; do
         --dry-run)      DRY_RUN=true; shift ;;
         --sync)         FORCE_SYNC=true; shift ;;
         --no-git-pull)  NO_GIT_PULL=true; shift ;;
+        --db)           CLI_DB_NAME="$2"; shift 2 ;;
+        --all-dbs)      CLI_DB_NAME="ALL"; shift ;;
         --env)          ENV_FILE="$2"; shift 2 ;;
         -h|--help)      usage; exit 0 ;;
         *)              echo "Opción desconocida: $1" >&2; usage; exit 1 ;;
@@ -83,7 +88,7 @@ ODOO_SERVICE="${ODOO_SERVICE:-}"
 ODOO_PYTHON="${ODOO_PYTHON:-}"
 ODOO_BIN="${ODOO_BIN:-}"
 ODOO_CONF="${ODOO_CONF:-}"
-DB_NAME="${DB_NAME:-}"
+DB_NAME="${CLI_DB_NAME:-${DB_NAME:-}}"
 DB_USER="${DB_USER:-}"
 BACKUP_DIR="${BACKUP_DIR:-/var/backups/odoo}"
 CONSULTAPERU_API_TOKEN="${CONSULTAPERU_API_TOKEN:-}"
@@ -237,8 +242,9 @@ detect_odoo_env_on_ec2() {
 
     DB_USER="${DB_USER:-${ODOO_USER}}"
 
-    # 5. Autodetectar DB_NAME en PostgreSQL si no estaba fijado en odoo.conf
-    if [[ -z "${DB_NAME}" ]] && command -v psql >/dev/null 2>&1; then
+    # 5. Autodetectar DB_NAME en PostgreSQL si está vacío o en modo ALL
+    TARGET_DBS=()
+    if [[ -z "${DB_NAME}" || "${DB_NAME}" == "ALL" ]] && command -v psql >/dev/null 2>&1; then
         local pg_runner="postgres"
         if ! id postgres >/dev/null 2>&1; then
             pg_runner="${DB_USER}"
@@ -258,13 +264,22 @@ detect_odoo_env_on_ec2() {
             fi
         done <<< "${candidate_dbs}"
 
-        if [[ ${#odoo_dbs[@]} -eq 1 ]]; then
+        if [[ "${DB_NAME}" == "ALL" ]]; then
+            TARGET_DBS=("${odoo_dbs[@]}")
+            DB_NAME=$(IFS=,; echo "${TARGET_DBS[*]}")
+        elif [[ ${#odoo_dbs[@]} -eq 1 ]]; then
+            TARGET_DBS=("${odoo_dbs[0]}")
             DB_NAME="${odoo_dbs[0]}"
         elif [[ ${#odoo_dbs[@]} -gt 1 ]]; then
             err "Se encontraron varias bases de datos Odoo en PostgreSQL: ${odoo_dbs[*]}"
-            err "Define DB_NAME=\"nombre_bd\" en ${ENV_FILE} para elegir cuál actualizar."
+            err "Elige una opción:"
+            err "  - Actualizar solo una : ./scripts/deploy_ec2.sh --remote --db NOMBRE_BD"
+            err "  - Actualizar todas    : ./scripts/deploy_ec2.sh --remote --all-dbs"
+            err "  - O fija DB_NAME=\"NOMBRE_BD\" (o DB_NAME=\"ALL\") en scripts/deploy_ec2.env"
             exit 1
         fi
+    elif [[ -n "${DB_NAME}" ]]; then
+        IFS=',' read -r -a TARGET_DBS <<< "${DB_NAME}"
     fi
 
     # Resumen visible de todo lo detectado
@@ -305,11 +320,13 @@ detect_odoo_env_on_ec2() {
 }
 
 run_psql() {
+    local target_db="$1"
+    shift
     local pg_user="${DB_USER}"
-    if ! sudo -u "${pg_user}" psql -d "${DB_NAME}" -tAc "SELECT 1;" >/dev/null 2>&1; then
+    if ! sudo -u "${pg_user}" psql -d "${target_db}" -tAc "SELECT 1;" >/dev/null 2>&1; then
         pg_user="postgres"
     fi
-    sudo -u "${pg_user}" psql -d "${DB_NAME}" "$@"
+    sudo -u "${pg_user}" psql -d "${target_db}" "$@"
 }
 
 # ==============================================================================
@@ -448,10 +465,17 @@ GIT_PULL_EOF
         REMOTE_FLAGS+=" --no-git-pull"
     fi
 
-    # 3. Ejecutar fase --on-ec2 en el servidor remoto (pasando token si fue definido)
+    # 3. Ejecutar fase --on-ec2 en el servidor remoto (pasando DB_NAME y token si fueron definidos)
     log "Ejecutando fase de despliegue dentro de EC2..."
+    if [[ -n "${DB_NAME}" ]]; then
+        if [[ "${DB_NAME}" == "ALL" ]]; then
+            REMOTE_FLAGS+=" --all-dbs"
+        else
+            REMOTE_FLAGS+=" --db ${DB_NAME}"
+        fi
+    fi
     ssh -t "${SSH_OPTS[@]}" "${EC2_USER}@${EC2_HOST}" \
-        "chmod +x '${EC2_CUSTOM_ADDONS_DIR}/scripts/deploy_ec2.sh' && CONSULTAPERU_API_TOKEN='${CONSULTAPERU_API_TOKEN}' GIT_BRANCH='${GIT_BRANCH}' MODULES_LIST='${MODULES_LIST}' '${EC2_CUSTOM_ADDONS_DIR}/scripts/deploy_ec2.sh' ${REMOTE_FLAGS}"
+        "chmod +x '${EC2_CUSTOM_ADDONS_DIR}/scripts/deploy_ec2.sh' && DB_NAME='${DB_NAME}' CONSULTAPERU_API_TOKEN='${CONSULTAPERU_API_TOKEN}' GIT_BRANCH='${GIT_BRANCH}' MODULES_LIST='${MODULES_LIST}' '${EC2_CUSTOM_ADDONS_DIR}/scripts/deploy_ec2.sh' ${REMOTE_FLAGS}"
 
     ok "Despliegue remoto finalizado."
     exit 0
@@ -462,46 +486,50 @@ fi
 # ==============================================================================
 detect_odoo_env_on_ec2
 
-# 1. Validación previa de campos manuales x_* en PostgreSQL (evita fallos de tipo)
-log "1/6 Verificando tipos de campos x_* existentes en ir_model_fields..."
+# 1. Validación previa de campos manuales x_* en PostgreSQL para cada BD
+log "1/6 Verificando tipos de campos x_* existentes en ir_model_fields (${TARGET_DBS[*]})..."
 if command -v psql >/dev/null 2>&1; then
-    CONFLICTS=$(run_psql -tAc "
-        SELECT model || '.' || name || ' (' || ttype || ', state=' || state || ')'
-        FROM ir_model_fields
-        WHERE (
-            (model IN ('crm.lead', 'sale.order') AND name IN ('x_plazo_entrega', 'x_disponibilidad_stock', 'x_marca_sugerida'))
-            OR (model = 'sale.order' AND name IN ('x_nro_cuenta_cte', 'x_nro_cci'))
-            OR (model = 'sale.order.line' AND name = 'x_marca')
-        )
-        AND ttype NOT IN ('char', 'text');
-    " 2>/dev/null || true)
+    for db in "${TARGET_DBS[@]}"; do
+        CONFLICTS=$(run_psql "${db}" -tAc "
+            SELECT model || '.' || name || ' (' || ttype || ', state=' || state || ')'
+            FROM ir_model_fields
+            WHERE (
+                (model IN ('crm.lead', 'sale.order') AND name IN ('x_plazo_entrega', 'x_disponibilidad_stock', 'x_marca_sugerida'))
+                OR (model = 'sale.order' AND name IN ('x_nro_cuenta_cte', 'x_nro_cci'))
+                OR (model = 'sale.order.line' AND name = 'x_marca')
+            )
+            AND ttype NOT IN ('char', 'text');
+        " 2>/dev/null || true)
 
-    if [[ -n "${CONFLICTS}" ]]; then
-        err "Se detectaron campos existentes con tipo incompatible (se esperaba 'char'):"
-        echo "${CONFLICTS}" >&2
-        err "Abortando despliegue antes de modificar la base de datos."
-        exit 1
-    fi
+        if [[ -n "${CONFLICTS}" ]]; then
+            err "En BD '${db}' se detectaron campos con tipo incompatible (se esperaba 'char'):"
+            echo "${CONFLICTS}" >&2
+            err "Abortando despliegue antes de modificar la base de datos."
+            exit 1
+        fi
+    done
     ok "Tipos de campos x_* compatibles (o aún no creados)."
 else
     warn "No se encontró 'psql' en el PATH; se omite verificación SQL previa."
 fi
 
-# 2. Respaldo de la base de datos PostgreSQL
+# 2. Respaldo de cada base de datos PostgreSQL
 TIMESTAMP="$(date +%Y%m%d_%H%M%S)"
-BACKUP_FILE="${BACKUP_DIR}/${DB_NAME}_${TIMESTAMP}.dump"
-log "2/6 Generando respaldo de PostgreSQL en ${BACKUP_FILE}..."
+log "2/6 Generando respaldo de PostgreSQL en ${BACKUP_DIR}..."
 run_cmd sudo mkdir -p "${BACKUP_DIR}"
-if [[ "${DRY_RUN}" == "true" ]]; then
-    echo "[DRY-RUN] pg_dump -Fc ${DB_NAME} > ${BACKUP_FILE}"
-else
-    PG_DUMP_USER="${DB_USER}"
-    if ! sudo -u "${PG_DUMP_USER}" psql -d "${DB_NAME}" -tAc "SELECT 1;" >/dev/null 2>&1; then
-        PG_DUMP_USER="postgres"
+for db in "${TARGET_DBS[@]}"; do
+    BACKUP_FILE="${BACKUP_DIR}/${db}_${TIMESTAMP}.dump"
+    if [[ "${DRY_RUN}" == "true" ]]; then
+        echo "[DRY-RUN] pg_dump -Fc ${db} > ${BACKUP_FILE}"
+    else
+        PG_DUMP_USER="${DB_USER}"
+        if ! sudo -u "${PG_DUMP_USER}" psql -d "${db}" -tAc "SELECT 1;" >/dev/null 2>&1; then
+            PG_DUMP_USER="postgres"
+        fi
+        sudo -u "${PG_DUMP_USER}" pg_dump -Fc "${db}" | sudo tee "${BACKUP_FILE}" >/dev/null
+        ok "Respaldo creado correctamente: ${BACKUP_FILE}"
     fi
-    sudo -u "${PG_DUMP_USER}" pg_dump -Fc "${DB_NAME}" | sudo tee "${BACKUP_FILE}" >/dev/null
-    ok "Respaldo creado correctamente: ${BACKUP_FILE}"
-fi
+done
 
 # 3. Actualizar código Git (si aplica) y permisos
 log "3/6 Actualizando código y permisos en ${REPO_DIR}..."
@@ -516,56 +544,59 @@ if id "${ODOO_USER}" >/dev/null 2>&1; then
     run_cmd sudo chown -R "${ODOO_USER}:${ODOO_USER}" "${REPO_DIR}"
 fi
 
-# 4. Detectar qué módulos actualizar (-u) y cuáles instalar (-i)
-log "4/6 Detectando estado actual de los módulos (${MODULES_LIST})..."
-TO_UPDATE=()
-TO_INSTALL=()
-for mod in ${MODULES_LIST}; do
-    STATE=""
-    if command -v psql >/dev/null 2>&1; then
-        STATE=$(run_psql -tAc "SELECT state FROM ir_module_module WHERE name = '${mod}' LIMIT 1;" 2>/dev/null || true)
-    fi
-    if [[ "${STATE}" == "installed" ]]; then
-        TO_UPDATE+=("${mod}")
-    else
-        TO_INSTALL+=("${mod}")
-    fi
-done
-
-ODOO_ARGS=(-c "${ODOO_CONF}" -d "${DB_NAME}" --stop-after-init)
-if [[ ${#TO_UPDATE[@]} -gt 0 ]]; then
-    JOINED_U=$(IFS=,; echo "${TO_UPDATE[*]}")
-    ODOO_ARGS+=(-u "${JOINED_U}")
-    log "   -> Módulos a actualizar (-u): ${JOINED_U}"
-fi
-if [[ ${#TO_INSTALL[@]} -gt 0 ]]; then
-    JOINED_I=$(IFS=,; echo "${TO_INSTALL[*]}")
-    ODOO_ARGS+=(-i "${JOINED_I}")
-    log "   -> Módulos a instalar (-i):   ${JOINED_I}"
-fi
-
-# 5. Detener Odoo, aplicar actualización/instalación y guardar token opcional
-log "5/6 Aplicando cambios en Odoo..."
+# 4. Detener Odoo una sola vez antes de actualizar las BDs
+log "4/6 Deteniendo servicio Odoo..."
 if [[ -n "${ODOO_SERVICE}" ]]; then
     run_cmd sudo systemctl stop "${ODOO_SERVICE}"
 else
     warn "No se detectó servicio systemd de Odoo; asegúrate de detener Odoo manualmente si sigue corriendo."
 fi
 
-run_cmd sudo -u "${ODOO_USER}" "${ODOO_PYTHON}" "${ODOO_BIN}" "${ODOO_ARGS[@]}"
+# 5. Actualizar/instalar módulos y token opcional en cada BD seleccionada
+log "5/6 Aplicando cambios en Odoo para: ${TARGET_DBS[*]}..."
+for db in "${TARGET_DBS[@]}"; do
+    log "   === Procesando BD: ${db} ==="
+    TO_UPDATE=()
+    TO_INSTALL=()
+    for mod in ${MODULES_LIST}; do
+        STATE=""
+        if command -v psql >/dev/null 2>&1; then
+            STATE=$(run_psql "${db}" -tAc "SELECT state FROM ir_module_module WHERE name = '${mod}' LIMIT 1;" 2>/dev/null || true)
+        fi
+        if [[ "${STATE}" == "installed" ]]; then
+            TO_UPDATE+=("${mod}")
+        else
+            TO_INSTALL+=("${mod}")
+        fi
+    done
 
-if [[ -n "${CONSULTAPERU_API_TOKEN}" ]] && command -v psql >/dev/null 2>&1; then
-    log "   -> Guardando parámetro autoclient_ruc.api_token en ir_config_parameter..."
-    if [[ "${DRY_RUN}" == "true" ]]; then
-        echo "[DRY-RUN] UPSERT ir_config_parameter (autoclient_ruc.api_token)"
-    else
-        run_psql -v token="${CONSULTAPERU_API_TOKEN}" -c "
-            INSERT INTO ir_config_parameter (key, value, create_uid, create_date, write_uid, write_date)
-            VALUES ('autoclient_ruc.api_token', :'token', 1, NOW(), 1, NOW())
-            ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, write_date = NOW();
-        " >/dev/null
+    ODOO_ARGS=(-c "${ODOO_CONF}" -d "${db}" --stop-after-init)
+    if [[ ${#TO_UPDATE[@]} -gt 0 ]]; then
+        JOINED_U=$(IFS=,; echo "${TO_UPDATE[*]}")
+        ODOO_ARGS+=(-u "${JOINED_U}")
+        log "   -> [${db}] Actualizar (-u): ${JOINED_U}"
     fi
-fi
+    if [[ ${#TO_INSTALL[@]} -gt 0 ]]; then
+        JOINED_I=$(IFS=,; echo "${TO_INSTALL[*]}")
+        ODOO_ARGS+=(-i "${JOINED_I}")
+        log "   -> [${db}] Instalar (-i):   ${JOINED_I}"
+    fi
+
+    run_cmd sudo -u "${ODOO_USER}" "${ODOO_PYTHON}" "${ODOO_BIN}" "${ODOO_ARGS[@]}"
+
+    if [[ -n "${CONSULTAPERU_API_TOKEN}" ]] && command -v psql >/dev/null 2>&1; then
+        log "   -> [${db}] Guardando parámetro autoclient_ruc.api_token en ir_config_parameter..."
+        if [[ "${DRY_RUN}" == "true" ]]; then
+            echo "[DRY-RUN] UPSERT ir_config_parameter (autoclient_ruc.api_token) en ${db}"
+        else
+            run_psql "${db}" -v token="${CONSULTAPERU_API_TOKEN}" -c "
+                INSERT INTO ir_config_parameter (key, value, create_uid, create_date, write_uid, write_date)
+                VALUES ('autoclient_ruc.api_token', :'token', 1, NOW(), 1, NOW())
+                ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, write_date = NOW();
+            " >/dev/null
+        fi
+    fi
+done
 
 # 6. Reiniciar servicio Odoo
 log "6/6 Iniciando servicio Odoo..."
