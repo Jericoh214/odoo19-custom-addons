@@ -240,13 +240,14 @@ detect_odoo_env_on_ec2() {
     local odoo_base_dir=""
     [[ -n "${ODOO_BIN}" ]] && odoo_base_dir="$(dirname "${ODOO_BIN}")"
 
+    local user_home="${HOME}"
+    if [[ -n "${ODOO_USER}" ]]; then
+        local detected_home
+        detected_home=$(getent passwd "${ODOO_USER}" 2>/dev/null | cut -d: -f6 || true)
+        [[ -n "${detected_home}" ]] && user_home="${detected_home}"
+    fi
+
     if [[ -z "${ODOO_CONF}" ]]; then
-        local user_home="${HOME}"
-        if [[ -n "${ODOO_USER}" ]]; then
-            local detected_home
-            detected_home=$(getent passwd "${ODOO_USER}" 2>/dev/null | cut -d: -f6 || true)
-            [[ -n "${detected_home}" ]] && user_home="${detected_home}"
-        fi
         for candidate in \
             /etc/odoo/odoo.conf \
             /etc/odoo19/odoo.conf \
@@ -277,18 +278,26 @@ detect_odoo_env_on_ec2() {
     fi
 
     if [[ -z "${ODOO_PYTHON}" ]]; then
-        # Priorizar entornos virtuales cercanos antes que /usr/bin/python3
-        for candidate in \
-            "${odoo_base_dir}/venv/bin/python3" \
-            "${odoo_base_dir}/../venv/bin/python3" \
-            "${odoo_base_dir}/entorno_virtual/bin/python3" \
-            "${odoo_base_dir}/../entorno_virtual/bin/python3" \
-            "${REPO_DIR}/../venv/bin/python3" \
-            "${REPO_DIR}/../entorno_virtual/bin/python3" \
-            /opt/odoo/venv/bin/python3 \
-            /opt/odoo/entorno_virtual/bin/python3 \
-            "$(command -v python3 || true)"
-        do
+        # Priorizar entornos virtuales cercanos (incluyendo *venv* como odoo19-venv) antes que /usr/bin/python3
+        local py_candidates=(
+            "${user_home}/odoo19-venv/bin/python3"
+            "${REPO_DIR}/../odoo19-venv/bin/python3"
+            "${odoo_base_dir}/venv/bin/python3"
+            "${odoo_base_dir}/../venv/bin/python3"
+            "${odoo_base_dir}/entorno_virtual/bin/python3"
+            "${odoo_base_dir}/../entorno_virtual/bin/python3"
+            "${REPO_DIR}/../venv/bin/python3"
+            "${REPO_DIR}/../entorno_virtual/bin/python3"
+            /opt/odoo/venv/bin/python3
+            /opt/odoo/entorno_virtual/bin/python3
+        )
+        # Agregar cualquier carpeta *venv* en user_home o junto a odoo19
+        for vpy in "${user_home}"/*venv*/bin/python3 "${odoo_base_dir}"/*venv*/bin/python3 "${REPO_DIR}/.."/*venv*/bin/python3; do
+            [[ -x "${vpy}" ]] && py_candidates+=("${vpy}")
+        done
+        py_candidates+=("$(command -v python3 || true)")
+
+        for candidate in "${py_candidates[@]}"; do
             if [[ -n "${candidate}" && -x "${candidate}" ]]; then
                 ODOO_PYTHON="${candidate}"
                 break
@@ -534,6 +543,7 @@ DETECT_DIR_EOF
                     --exclude='__pycache__' \
                     --exclude='*.pyc' \
                     --exclude='*.env' \
+                    --exclude='aws_config.json' \
                     -e "ssh ${SSH_OPTS[*]}" \
                     "${REPO_DIR}/jilanquiri_custom" \
                     "${REPO_DIR}/autoclient_ruc" \
@@ -541,7 +551,7 @@ DETECT_DIR_EOF
                     "${EC2_USER}@${EC2_HOST}:${EC2_CUSTOM_ADDONS_DIR}/"
             else
                 tar -czf - \
-                    --exclude='__pycache__' --exclude='*.pyc' --exclude='*.env' \
+                    --exclude='__pycache__' --exclude='*.pyc' --exclude='*.env' --exclude='aws_config.json' \
                     -C "${REPO_DIR}" jilanquiri_custom autoclient_ruc scripts \
                     | ssh "${SSH_OPTS[@]}" "${EC2_USER}@${EC2_HOST}" "tar -xzf - -C '${EC2_CUSTOM_ADDONS_DIR}'"
             fi
