@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<odoo>
+    <record id="view_partner_form_inherit_autoclient_ruc" model="ir.ui.view">
+        <field name="name">res.partner.form.inherit.autoclient.ruc</field>
+        <field name="model">res.partner</field>
+        <field name="inherit_id" ref="l10n_latam_base.view_partner_latam_form"/>
+        <field name="priority">110</field>
+        <field name="arch" type="xml">
+            <xpath expr="//field[@name='vat']" position="after">
+                <button name="action_consult_sunat"
+                        type="object"
+                        string="Consultar SUNAT"
+                        icon="fa-search"
+                        class="btn-link oe_inline ms-1 p-0"
+                        invisible="parent_id"
+                        title="Consultar y autocompletar datos desde SUNAT / RENIEC"/>
+            </xpath>
+        </field>
+    </record>
+</odoo>
