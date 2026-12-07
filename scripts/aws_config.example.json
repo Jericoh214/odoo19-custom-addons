@@ -1,0 +1,13 @@
+{
+  "ec2_host": "TU_IP_PUBLICA_DE_AWS",
+  "ec2_user": "ubuntu",
+  "ssh_key": "~/Documents/Jilanquiri/llave_jilanquiri.pem",
+  "remote_addons_path": "~/odoo19/addons,~/custom_addons",
+  "remote_venv_python": "~/odoo19-venv/bin/python3",
+  "remote_odoo_bin": "~/odoo19/odoo-bin",
+  "remote_log_file": "~/odoo19.log",
+  "odoo_port": 8069,
+  "db_target": "ALL",
+  "git_branch": "main",
+  "auto_git_push": false
+}

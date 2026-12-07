@@ -14,6 +14,7 @@ __pycache__/
 odoo.conf
 *.log
 deploy_ec2.env
+aws_config.json
 *.env
 !*.env.example
 
