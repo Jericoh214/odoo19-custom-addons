@@ -7,7 +7,7 @@
         <field name="inherit_id" ref="base.res_config_settings_view_form"/>
         <field name="arch" type="xml">
             <xpath expr="//form" position="inside">
-                <app data-string="Consulta Perú" string="Consulta Perú" name="autoclient_ruc">
+                <app data-string="Consulta Perú" string="Consulta Perú" name="autoclient_ruc" logo="/base/static/description/settings.png">
                     <block title="Integración Consulta Perú (RUC y DNI)" id="consultaperu_settings">
                         <setting id="consultaperu_api_token_setting" string="API Token" help="Token de autenticación para realizar consultas de RUC y DNI en consultaperuapi.com">
                             <field name="consultaperu_api_token" password="True" placeholder="Ingrese su API Token de consultaperuapi.com"/>

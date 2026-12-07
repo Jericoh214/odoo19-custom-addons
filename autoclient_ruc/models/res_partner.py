@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 import logging
+import os
 import re
 import unicodedata
 import requests
@@ -49,6 +50,8 @@ class ResPartner(models.Model):
 
     def _get_consultaperu_api_token(self):
         token = self.env['ir.config_parameter'].sudo().get_param('autoclient_ruc.api_token')
+        if not token:
+            token = os.environ.get('CONSULTAPERU_API_TOKEN', '')
         return (token or '').strip()
 
     def _find_country_pe(self):
@@ -93,8 +96,9 @@ class ResPartner(models.Model):
 
     def _is_compatible_id_type(self, doc_kind):
         """
-        Evita sobrescribir si el usuario eligió explícitamente otro documento
-        (ej. Pasaporte o Carnet de Extranjería) que no sea RUC/DNI/VAT genérico.
+        Solo omite la consulta automática si el usuario eligió explícitamente
+        Pasaporte o Carnet de Extranjería. Para RUC, DNI, VAT genérico o vacío,
+        permite consultar y actualizar automáticamente el tipo de documento.
         """
         if 'l10n_latam_identification_type_id' not in self._fields:
             return True
@@ -102,19 +106,11 @@ class ResPartner(models.Model):
         if not id_type:
             return True
         norm_name = _normalize_text(id_type.name)
-        pe_code = getattr(id_type, 'l10n_pe_vat_code', False)
-        if doc_kind == 'ruc':
-            return bool(
-                id_type.is_vat
-                or pe_code in ('6', '0', False)
-                or norm_name in ('RUC', 'VAT', 'NIF', 'IVA', 'IDENTIFICATION NUMBER')
-            )
-        if doc_kind == 'dni':
-            return bool(
-                id_type.is_vat
-                or pe_code in ('1', '0', False)
-                or norm_name in ('DNI', 'VAT', 'NIF', 'IVA', 'RUC', 'IDENTIFICATION NUMBER')
-            )
+        pe_code = str(getattr(id_type, 'l10n_pe_vat_code', '') or '').strip()
+        if pe_code in ('4', '7'):
+            return False
+        if any(tok in norm_name for tok in ('PASAPORT', 'PASSPORT', 'EXTRANJER', 'FOREIGN')):
+            return False
         return True
 
     def _find_state(self, dept_name=None, ubigeo=None, country_id=None):
@@ -471,7 +467,9 @@ class ResPartner(models.Model):
             data.get('direccion')
             or data.get('direccion_completa')
             or data.get('domicilio_fiscal')
+            or data.get('direccion_fiscal')
             or data.get('direccionFiscal')
+            or data.get('domicilio')
         )
 
         street = ''
@@ -557,7 +555,8 @@ class ResPartner(models.Model):
                     msg = res_json.get('message') or _("DNI no encontrado en RENIEC.")
                     return {}, msg
 
-                data = res_json.get('data', res_json) if isinstance(res_json, dict) else {}
+                raw_data = res_json.get('data') if isinstance(res_json, dict) else None
+                data = raw_data if isinstance(raw_data, dict) else (res_json if isinstance(res_json, dict) else {})
 
                 # 1. Nombre completo
                 nombres = data.get('nombres') or data.get('nombres_completos') or ''
@@ -623,7 +622,8 @@ class ResPartner(models.Model):
                 msg = res_json.get('message') or _("RUC no encontrado en SUNAT.")
                 return {}, msg
 
-            data = res_json.get('data', res_json) if isinstance(res_json, dict) else {}
+            raw_data = res_json.get('data') if isinstance(res_json, dict) else None
+            data = raw_data if isinstance(raw_data, dict) else (res_json if isinstance(res_json, dict) else {})
             _logger.info(
                 "Datos RUC parseados: %s",
                 {k: data.get(k) for k in ('ruc', 'razon_social', 'razonSocial', 'ubigeo', 'estado', 'condicion') if k in data},
@@ -634,6 +634,7 @@ class ResPartner(models.Model):
                 data.get('razonSocial')
                 or data.get('razon_social')
                 or data.get('nombre_o_razon_social')
+                or data.get('denominacion')
                 or data.get('nombre')
             )
             if razon_social and str(razon_social).strip():
@@ -653,8 +654,8 @@ class ResPartner(models.Model):
                 vals['l10n_latam_identification_type_id'] = id_type.id
 
             # 4. Notas SUNAT (Estado, Condición y datos adicionales si vienen en el JSON)
-            estado_sunat = data.get('estado') or data.get('estado_del_contribuyente') or '-'
-            condicion_sunat = data.get('condicion') or data.get('condicion_de_domicilio') or '-'
+            estado_sunat = data.get('estado') or data.get('estado_del_contribuyente') or data.get('estado_contribuyente') or '-'
+            condicion_sunat = data.get('condicion') or data.get('condicion_de_domicilio') or data.get('condicion_domicilio') or '-'
             comment_parts = [f"Estado SUNAT: {estado_sunat}", f"Condición SUNAT: {condicion_sunat}"]
 
             nombre_comercial = data.get('nombre_comercial') or data.get('nombreComercial')
@@ -696,6 +697,40 @@ class ResPartner(models.Model):
             _logger.exception("Excepción no controlada en consulta RUC %s: %s", vat_clean, e)
             return {}, _("Ocurrió un error al procesar la respuesta de SUNAT.")
 
+    def _apply_consultaperu_onchange(self, vat_clean):
+        vals, error_msg = self._fetch_consultaperu_vals(vat_clean)
+        if vals:
+            # Asignar en orden jerárquico para respetar onchanges encadenados de Odoo 19
+            ordered_keys = [
+                'vat',
+                'is_company',
+                'company_type',
+                'name',
+                'country_id',
+                'l10n_latam_identification_type_id',
+                'state_id',
+                'city_id',
+                'city',
+                'l10n_pe_district',
+                'zip',
+                'street',
+                'street2',
+                'comment',
+            ]
+            for field_name in ordered_keys:
+                if field_name in vals and field_name in self._fields:
+                    self[field_name] = vals[field_name]
+            for field_name, value in vals.items():
+                if field_name not in ordered_keys and field_name in self._fields:
+                    self[field_name] = value
+        elif error_msg:
+            return {
+                'warning': {
+                    'title': _('Consulta SUNAT / RENIEC'),
+                    'message': error_msg,
+                }
+            }
+
     @api.onchange('vat', 'l10n_latam_identification_type_id')
     def _onchange_vat_consultaperu(self):
         if not self.vat:
@@ -709,18 +744,47 @@ class ResPartner(models.Model):
         if not self._is_compatible_id_type(doc_kind):
             return
 
-        vals, error_msg = self._fetch_consultaperu_vals(vat_clean)
-        if vals:
-            for field_name, value in vals.items():
-                if field_name in self._fields:
-                    self[field_name] = value
-        elif error_msg:
-            return {
-                'warning': {
-                    'title': _('Consulta SUNAT / RENIEC'),
-                    'message': error_msg,
-                }
-            }
+        return self._apply_consultaperu_onchange(vat_clean)
+
+    @api.onchange('name')
+    def _onchange_name_ruc_consultaperu(self):
+        """
+        Si el usuario escribe un RUC peruano de 11 dígitos directamente en el campo Nombre
+        (cuando Número de Identificación aún está vacío), lo mueve a vat y autocompleta todo.
+        """
+        if self.vat or not self.name:
+            return
+        candidate = _clean_vat_number(self.name)
+        if candidate.isdigit() and len(candidate) == 11 and candidate.startswith(('10', '15', '17', '20')):
+            return self._apply_consultaperu_onchange(candidate)
+
+    @api.onchange('city_id')
+    def _onchange_city_id(self):
+        """
+        Evita que base_address_extended._onchange_city_id borre el Ubigeo (zip)
+        durante la segunda pasada de onchange en Odoo 19, ya que res.city en Perú
+        no define zipcode (el ubigeo de 6 dígitos pertenece al distrito).
+        """
+        prev_zip = self.zip
+        parent_fn = getattr(super(), '_onchange_city_id', None)
+        res = parent_fn() if callable(parent_fn) else None
+        if self.city_id and not self.zip:
+            district_code = (
+                getattr(self, 'l10n_pe_district', False)
+                and getattr(self.l10n_pe_district, 'code', False)
+            )
+            if district_code and str(district_code).strip().isdigit() and len(str(district_code).strip()) == 6:
+                self.zip = str(district_code).strip()
+            elif prev_zip:
+                self.zip = prev_zip
+        return res
+
+    @api.onchange('l10n_pe_district')
+    def _onchange_l10n_pe_district_ubigeo(self):
+        if 'l10n_pe_district' in self._fields and self.l10n_pe_district:
+            code = str(getattr(self.l10n_pe_district, 'code', '') or '').strip()
+            if code.isdigit() and len(code) == 6:
+                self.zip = code
 
     def action_consult_sunat(self):
         """Botón manual para consultar o actualizar datos del contacto desde SUNAT/RENIEC."""

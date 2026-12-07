@@ -595,6 +595,15 @@ for db in "${TARGET_DBS[@]}"; do
                 ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, write_date = NOW();
             " >/dev/null
         fi
+    elif command -v psql >/dev/null 2>&1; then
+        EXISTING_TOKEN=$(run_psql "${db}" -tAc "SELECT value FROM ir_config_parameter WHERE key = 'autoclient_ruc.api_token' LIMIT 1;" 2>/dev/null || true)
+        if [[ -z "${EXISTING_TOKEN}" ]]; then
+            warn "[${db}] autoclient_ruc.api_token NO está configurado en esta BD."
+            warn "         Para activar el autocompletado de RUC, configúralo en Odoo -> Ajustes -> Consulta Perú"
+            warn "         o define CONSULTAPERU_API_TOKEN en scripts/deploy_ec2.env y vuelve a ejecutar."
+        else
+            ok "[${db}] autoclient_ruc.api_token ya está configurado en la BD."
+        fi
     fi
 done
 
