@@ -296,14 +296,27 @@ detect_odoo_env_on_ec2() {
         done
     fi
 
-    # Si no hubo ODOO_CONF ni --addons-path en el proceso, construir addons_path por defecto
-    if [[ -z "${ODOO_CONF}" && -z "${DETECTED_ADDONS_PATH}" && -n "${odoo_base_dir}" ]]; then
-        if [[ -d "${odoo_base_dir}/addons" ]]; then
-            DETECTED_ADDONS_PATH="${odoo_base_dir}/addons,${REPO_DIR}"
-        else
-            DETECTED_ADDONS_PATH="${REPO_DIR}"
+    # Construir EFFECTIVE_ADDONS_PATH garantizando que SIEMPRE incluya REPO_DIR (evita 'manifest not found')
+    EFFECTIVE_ADDONS_PATH="${DETECTED_ADDONS_PATH}"
+    if [[ -z "${EFFECTIVE_ADDONS_PATH}" && -n "${ODOO_CONF}" && -r "${ODOO_CONF}" ]]; then
+        local conf_addons
+        conf_addons=$(read_conf_value "${ODOO_CONF}" "addons_path")
+        if [[ -n "${conf_addons}" && "${conf_addons}" != "False" && "${conf_addons}" != "None" ]]; then
+            EFFECTIVE_ADDONS_PATH="${conf_addons}"
         fi
     fi
+    if [[ -z "${EFFECTIVE_ADDONS_PATH}" ]]; then
+        local base_addons=""
+        [[ -n "${odoo_base_dir}" && -d "${odoo_base_dir}/addons" ]] && base_addons="${odoo_base_dir}/addons"
+        if [[ -n "${base_addons}" ]]; then
+            EFFECTIVE_ADDONS_PATH="${base_addons},${REPO_DIR}"
+        else
+            EFFECTIVE_ADDONS_PATH="${REPO_DIR}"
+        fi
+    elif [[ "${EFFECTIVE_ADDONS_PATH}" != *"${REPO_DIR}"* ]]; then
+        EFFECTIVE_ADDONS_PATH="${EFFECTIVE_ADDONS_PATH},${REPO_DIR}"
+    fi
+    EFFECTIVE_ADDONS_PATH=$(echo "${EFFECTIVE_ADDONS_PATH}" | sed 's/[[:space:]]*,[[:space:]]*/,/g')
 
     if [[ -z "${ODOO_USER}" ]]; then
         if id odoo >/dev/null 2>&1; then
@@ -382,19 +395,17 @@ detect_odoo_env_on_ec2() {
     echo "    ODOO_PYTHON  : ${ODOO_PYTHON:-<no detectado>}"
     echo "    ODOO_BIN     : ${ODOO_BIN:-<no detectado>}"
     echo "    ODOO_CONF    : ${ODOO_CONF:-<sin .conf, usando --addons-path>}"
-    if [[ -z "${ODOO_CONF}" && -n "${DETECTED_ADDONS_PATH}" ]]; then
-        echo "    ADDONS_PATH  : ${DETECTED_ADDONS_PATH}"
-    fi
+    echo "    ADDONS_PATH  : ${EFFECTIVE_ADDONS_PATH:-<no detectado>}"
     echo "    DB_USER      : ${DB_USER:-<no detectado>}"
     echo "    DB_NAME      : ${DB_NAME:-<no detectado>}"
     echo "    MODULES_LIST : ${MODULES_LIST}"
     echo "------------------------------------------------------------"
 
-    # Validar campos críticos (ODOO_CONF es opcional si se detectó --addons-path)
+    # Validar campos críticos (ODOO_CONF es opcional si se detectó EFFECTIVE_ADDONS_PATH)
     local missing=()
     [[ -z "${ODOO_PYTHON}" ]] && missing+=("ODOO_PYTHON")
     [[ -z "${ODOO_BIN}" ]]    && missing+=("ODOO_BIN")
-    [[ -z "${ODOO_CONF}" && -z "${DETECTED_ADDONS_PATH}" ]] && missing+=("ODOO_CONF")
+    [[ -z "${ODOO_CONF}" && -z "${EFFECTIVE_ADDONS_PATH}" ]] && missing+=("ODOO_CONF")
     [[ -z "${DB_NAME}" ]]     && missing+=("DB_NAME")
 
     if [[ ${#missing[@]} -gt 0 ]]; then
@@ -665,10 +676,11 @@ for db in "${TARGET_DBS[@]}"; do
     done
 
     ODOO_ARGS=(-d "${db}" --stop-after-init --no-http)
+    if [[ -n "${EFFECTIVE_ADDONS_PATH}" ]]; then
+        ODOO_ARGS=(--addons-path="${EFFECTIVE_ADDONS_PATH}" "${ODOO_ARGS[@]}")
+    fi
     if [[ -n "${ODOO_CONF}" ]]; then
         ODOO_ARGS=(-c "${ODOO_CONF}" "${ODOO_ARGS[@]}")
-    elif [[ -n "${DETECTED_ADDONS_PATH}" ]]; then
-        ODOO_ARGS=(--addons-path="${DETECTED_ADDONS_PATH}" "${ODOO_ARGS[@]}")
     fi
     if [[ ${#TO_UPDATE[@]} -gt 0 ]]; then
         JOINED_U=$(IFS=,; echo "${TO_UPDATE[*]}")
@@ -692,11 +704,13 @@ for db in "${TARGET_DBS[@]}"; do
         if [[ "${DRY_RUN}" == "true" ]]; then
             echo "[DRY-RUN] UPSERT ir_config_parameter (autoclient_ruc.api_token) en ${db}"
         else
-            run_psql "${db}" -v token="${CONSULTAPERU_API_TOKEN}" -c "
-                INSERT INTO ir_config_parameter (key, value, create_uid, create_date, write_uid, write_date)
-                VALUES ('autoclient_ruc.api_token', :'token', 1, NOW(), 1, NOW())
-                ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, write_date = NOW();
-            " >/dev/null
+            # Nota: psql solo interpola :'token' leyendo desde stdin (no con -c)
+            run_psql "${db}" -v ON_ERROR_STOP=1 -v token="${CONSULTAPERU_API_TOKEN}" <<'SQL_EOF' >/dev/null
+INSERT INTO ir_config_parameter (key, value, create_uid, create_date, write_uid, write_date)
+VALUES ('autoclient_ruc.api_token', :'token', 1, NOW(), 1, NOW())
+ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, write_date = NOW();
+SQL_EOF
+            ok "[${db}] Token autoclient_ruc.api_token guardado correctamente."
         fi
     elif command -v psql >/dev/null 2>&1; then
         EXISTING_TOKEN=$(run_psql "${db}" -tAc "SELECT value FROM ir_config_parameter WHERE key = 'autoclient_ruc.api_token' LIMIT 1;" 2>/dev/null || true)
