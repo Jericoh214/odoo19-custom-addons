@@ -135,24 +135,42 @@ detect_odoo_env_on_ec2() {
     [[ -n "${ODOO_BIN}"    && ! -f "${ODOO_BIN}" ]]    && ODOO_BIN=""
     [[ -n "${ODOO_PYTHON}" && ! -x "${ODOO_PYTHON}" ]] && ODOO_PYTHON=""
 
-    # 1. Detectar servicio systemd de Odoo
+    # 1. Detectar proceso activo de odoo-bin primero (permite hallar servicio, venv, cwd, conf y addons_path)
+    local proc_pid=""
+    local proc_cwd=""
+    local exec_line=""
+    DETECTED_ADDONS_PATH=""
+    proc_pid=$(pgrep -f "odoo-bin" | head -n 1 || true)
+
+    if [[ -n "${proc_pid}" ]]; then
+        proc_cwd=$(readlink -f "/proc/${proc_pid}/cwd" 2>/dev/null || true)
+        if [[ -r "/proc/${proc_pid}/cmdline" ]]; then
+            exec_line=$(tr '\0' ' ' < "/proc/${proc_pid}/cmdline")
+        fi
+        if [[ -z "${ODOO_USER}" ]]; then
+            ODOO_USER=$(ps -o user= -p "${proc_pid}" 2>/dev/null | tr -d '[:space:]' || true)
+        fi
+        # Detectar nombre exacto de servicio systemd desde cgroup (sirve aunque no se llame 'odoo*')
+        if [[ -z "${ODOO_SERVICE}" && -r "/proc/${proc_pid}/cgroup" ]]; then
+            ODOO_SERVICE=$(sed -n 's|.*/\([^/]*\)\.service$|\1|p' "/proc/${proc_pid}/cgroup" | head -n 1 || true)
+        fi
+        # Detectar venv activo desde /proc/PID/environ (preserva site-packages del venv)
+        if [[ -z "${ODOO_PYTHON}" && -r "/proc/${proc_pid}/environ" ]]; then
+            local venv_dir
+            venv_dir=$(tr '\0' '\n' < "/proc/${proc_pid}/environ" | awk -F'=' '$1=="VIRTUAL_ENV"{print $2; exit}' || true)
+            if [[ -n "${venv_dir}" && -x "${venv_dir}/bin/python3" ]]; then
+                ODOO_PYTHON="${venv_dir}/bin/python3"
+            fi
+        fi
+    fi
+
+    # Fallback de servicio systemd buscando unidades 'odoo*'
     if [[ -z "${ODOO_SERVICE}" ]] && command -v systemctl >/dev/null 2>&1; then
         ODOO_SERVICE=$(systemctl list-units --type=service --all --no-legend --no-pager 'odoo*' 2>/dev/null \
             | awk '{print $1}' | sed 's/\.service$//' | head -n 1 || true)
         if [[ -z "${ODOO_SERVICE}" ]]; then
             ODOO_SERVICE=$(systemctl list-unit-files --type=service --no-legend --no-pager 'odoo*' 2>/dev/null \
                 | awk '{print $1}' | sed 's/\.service$//' | head -n 1 || true)
-        fi
-    fi
-
-    # 2. Detectar comando en ejecución (odoo-bin) o desde systemd ExecStart
-    local proc_pid=""
-    local exec_line=""
-    proc_pid=$(pgrep -f "odoo-bin" | head -n 1 || true)
-    if [[ -n "${proc_pid}" && -r "/proc/${proc_pid}/cmdline" ]]; then
-        exec_line=$(tr '\0' ' ' < "/proc/${proc_pid}/cmdline")
-        if [[ -z "${ODOO_USER}" ]]; then
-            ODOO_USER=$(ps -o user= -p "${proc_pid}" 2>/dev/null | tr -d '[:space:]' || true)
         fi
     fi
 
@@ -163,41 +181,55 @@ detect_odoo_env_on_ec2() {
         fi
     fi
 
-    # Extraer PYTHON, ODOO_BIN y ODOO_CONF desde exec_line
+    # 2. Extraer PYTHON, ODOO_BIN, ODOO_CONF y --addons-path desde exec_line
     if [[ -n "${exec_line}" ]]; then
         local tokens=()
         read -r -a tokens <<< "${exec_line}"
         local i=0
         while [[ $i -lt ${#tokens[@]} ]]; do
             local tok="${tokens[$i]}"
-            if [[ -z "${ODOO_PYTHON}" && "${tok}" == *python* && -x "${tok}" ]]; then
-                ODOO_PYTHON="${tok}"
+            if [[ -z "${ODOO_PYTHON}" && "${tok}" == *python* ]]; then
+                if [[ -x "${tok}" ]]; then
+                    ODOO_PYTHON="${tok}"
+                elif [[ -n "${proc_cwd}" && -x "${proc_cwd}/${tok}" ]]; then
+                    ODOO_PYTHON="${proc_cwd}/${tok}"
+                fi
             elif [[ -z "${ODOO_BIN}" && "${tok}" == *odoo-bin ]]; then
-                ODOO_BIN="${tok}"
+                if [[ -f "${tok}" ]]; then
+                    ODOO_BIN="${tok}"
+                elif [[ -n "${proc_cwd}" && -f "${proc_cwd}/${tok}" ]]; then
+                    ODOO_BIN="${proc_cwd}/${tok}"
+                fi
             elif [[ "${tok}" == "-c" || "${tok}" == "--config" ]]; then
                 if [[ -z "${ODOO_CONF}" && $((i + 1)) -lt ${#tokens[@]} ]]; then
-                    ODOO_CONF="${tokens[$((i + 1))]}"
+                    local next_tok="${tokens[$((i + 1))]}"
+                    if [[ -f "${next_tok}" ]]; then
+                        ODOO_CONF="${next_tok}"
+                    elif [[ -n "${proc_cwd}" && -f "${proc_cwd}/${next_tok}" ]]; then
+                        ODOO_CONF="${proc_cwd}/${next_tok}"
+                    fi
                 fi
                 i=$((i + 1))
             elif [[ -z "${ODOO_CONF}" && "${tok}" == --config=* ]]; then
-                ODOO_CONF="${tok#--config=}"
+                local cfg_val="${tok#--config=}"
+                if [[ -f "${cfg_val}" ]]; then
+                    ODOO_CONF="${cfg_val}"
+                elif [[ -n "${proc_cwd}" && -f "${proc_cwd}/${cfg_val}" ]]; then
+                    ODOO_CONF="${proc_cwd}/${cfg_val}"
+                fi
+            elif [[ "${tok}" == "--addons-path" && $((i + 1)) -lt ${#tokens[@]} ]]; then
+                DETECTED_ADDONS_PATH="${tokens[$((i + 1))]}"
+                i=$((i + 1))
+            elif [[ "${tok}" == --addons-path=* ]]; then
+                DETECTED_ADDONS_PATH="${tok#--addons-path=}"
             fi
             i=$((i + 1))
         done
     fi
 
-    # 3. Fallbacks estándar si algo quedó vacío
-    if [[ -z "${ODOO_CONF}" ]]; then
-        for candidate in /etc/odoo/odoo.conf /etc/odoo19.conf /etc/odoo.conf /opt/odoo/odoo.conf "${REPO_DIR}/../odoo.conf"; do
-            if [[ -f "${candidate}" ]]; then
-                ODOO_CONF="$(readlink -f "${candidate}")"
-                break
-            fi
-        done
-    fi
-
+    # 3. Fallbacks amplios si algo quedó vacío
     if [[ -z "${ODOO_BIN}" ]]; then
-        for candidate in /opt/odoo/odoo/odoo-bin /opt/odoo19/odoo/odoo-bin /usr/bin/odoo "${REPO_DIR}/../odoo/odoo-bin"; do
+        for candidate in /opt/odoo/odoo/odoo-bin /opt/odoo19/odoo/odoo-bin /home/ubuntu/odoo19/odoo-bin /usr/bin/odoo "${REPO_DIR}/../odoo/odoo-bin" "${REPO_DIR}/../odoo19/odoo-bin"; do
             if [[ -f "${candidate}" ]]; then
                 ODOO_BIN="$(readlink -f "${candidate}")"
                 break
@@ -205,13 +237,72 @@ detect_odoo_env_on_ec2() {
         done
     fi
 
+    local odoo_base_dir=""
+    [[ -n "${ODOO_BIN}" ]] && odoo_base_dir="$(dirname "${ODOO_BIN}")"
+
+    if [[ -z "${ODOO_CONF}" ]]; then
+        local user_home="${HOME}"
+        if [[ -n "${ODOO_USER}" ]]; then
+            local detected_home
+            detected_home=$(getent passwd "${ODOO_USER}" 2>/dev/null | cut -d: -f6 || true)
+            [[ -n "${detected_home}" ]] && user_home="${detected_home}"
+        fi
+        for candidate in \
+            /etc/odoo/odoo.conf \
+            /etc/odoo19/odoo.conf \
+            /etc/odoo19.conf \
+            /etc/odoo-server.conf \
+            /etc/odoo.conf \
+            /opt/odoo/odoo.conf \
+            "${odoo_base_dir}/odoo.conf" \
+            "${odoo_base_dir}/odoo19.conf" \
+            "${REPO_DIR}/../odoo.conf" \
+            "${REPO_DIR}/../odoo19.conf" \
+            "${user_home}/odoo.conf" \
+            "${user_home}/odoo19.conf" \
+            "${user_home}/.odoorc"
+        do
+            if [[ -n "${candidate}" && -f "${candidate}" ]]; then
+                ODOO_CONF="$(readlink -f "${candidate}")"
+                break
+            fi
+        done
+    fi
+
+    # Búsqueda final de archivos *odoo*.conf en /etc y en el home del usuario
+    if [[ -z "${ODOO_CONF}" ]]; then
+        local found_conf
+        found_conf=$(find /etc "${REPO_DIR}/.." "${odoo_base_dir:-/tmp}" -maxdepth 2 -type f \( -name "*odoo*.conf" -o -name ".odoorc" \) 2>/dev/null | head -n 1 || true)
+        [[ -n "${found_conf}" ]] && ODOO_CONF="$(readlink -f "${found_conf}")"
+    fi
+
     if [[ -z "${ODOO_PYTHON}" ]]; then
-        for candidate in /opt/odoo/venv/bin/python3 /opt/odoo/entorno_virtual/bin/python3 "${REPO_DIR}/../entorno_virtual/bin/python3" "$(command -v python3 || true)"; do
+        # Priorizar entornos virtuales cercanos antes que /usr/bin/python3
+        for candidate in \
+            "${odoo_base_dir}/venv/bin/python3" \
+            "${odoo_base_dir}/../venv/bin/python3" \
+            "${odoo_base_dir}/entorno_virtual/bin/python3" \
+            "${odoo_base_dir}/../entorno_virtual/bin/python3" \
+            "${REPO_DIR}/../venv/bin/python3" \
+            "${REPO_DIR}/../entorno_virtual/bin/python3" \
+            /opt/odoo/venv/bin/python3 \
+            /opt/odoo/entorno_virtual/bin/python3 \
+            "$(command -v python3 || true)"
+        do
             if [[ -n "${candidate}" && -x "${candidate}" ]]; then
                 ODOO_PYTHON="${candidate}"
                 break
             fi
         done
+    fi
+
+    # Si no hubo ODOO_CONF ni --addons-path en el proceso, construir addons_path por defecto
+    if [[ -z "${ODOO_CONF}" && -z "${DETECTED_ADDONS_PATH}" && -n "${odoo_base_dir}" ]]; then
+        if [[ -d "${odoo_base_dir}/addons" ]]; then
+            DETECTED_ADDONS_PATH="${odoo_base_dir}/addons,${REPO_DIR}"
+        else
+            DETECTED_ADDONS_PATH="${REPO_DIR}"
+        fi
     fi
 
     if [[ -z "${ODOO_USER}" ]]; then
@@ -290,17 +381,20 @@ detect_odoo_env_on_ec2() {
     echo "    ODOO_USER    : ${ODOO_USER:-<no detectado>}"
     echo "    ODOO_PYTHON  : ${ODOO_PYTHON:-<no detectado>}"
     echo "    ODOO_BIN     : ${ODOO_BIN:-<no detectado>}"
-    echo "    ODOO_CONF    : ${ODOO_CONF:-<no detectado>}"
+    echo "    ODOO_CONF    : ${ODOO_CONF:-<sin .conf, usando --addons-path>}"
+    if [[ -z "${ODOO_CONF}" && -n "${DETECTED_ADDONS_PATH}" ]]; then
+        echo "    ADDONS_PATH  : ${DETECTED_ADDONS_PATH}"
+    fi
     echo "    DB_USER      : ${DB_USER:-<no detectado>}"
     echo "    DB_NAME      : ${DB_NAME:-<no detectado>}"
     echo "    MODULES_LIST : ${MODULES_LIST}"
     echo "------------------------------------------------------------"
 
-    # Validar campos críticos
+    # Validar campos críticos (ODOO_CONF es opcional si se detectó --addons-path)
     local missing=()
     [[ -z "${ODOO_PYTHON}" ]] && missing+=("ODOO_PYTHON")
     [[ -z "${ODOO_BIN}" ]]    && missing+=("ODOO_BIN")
-    [[ -z "${ODOO_CONF}" ]]   && missing+=("ODOO_CONF")
+    [[ -z "${ODOO_CONF}" && -z "${DETECTED_ADDONS_PATH}" ]] && missing+=("ODOO_CONF")
     [[ -z "${DB_NAME}" ]]     && missing+=("DB_NAME")
 
     if [[ ${#missing[@]} -gt 0 ]]; then
@@ -570,7 +664,12 @@ for db in "${TARGET_DBS[@]}"; do
         fi
     done
 
-    ODOO_ARGS=(-c "${ODOO_CONF}" -d "${db}" --stop-after-init)
+    ODOO_ARGS=(-d "${db}" --stop-after-init --no-http)
+    if [[ -n "${ODOO_CONF}" ]]; then
+        ODOO_ARGS=(-c "${ODOO_CONF}" "${ODOO_ARGS[@]}")
+    elif [[ -n "${DETECTED_ADDONS_PATH}" ]]; then
+        ODOO_ARGS=(--addons-path="${DETECTED_ADDONS_PATH}" "${ODOO_ARGS[@]}")
+    fi
     if [[ ${#TO_UPDATE[@]} -gt 0 ]]; then
         JOINED_U=$(IFS=,; echo "${TO_UPDATE[*]}")
         ODOO_ARGS+=(-u "${JOINED_U}")
@@ -582,7 +681,11 @@ for db in "${TARGET_DBS[@]}"; do
         log "   -> [${db}] Instalar (-i):   ${JOINED_I}"
     fi
 
-    run_cmd sudo -u "${ODOO_USER}" "${ODOO_PYTHON}" "${ODOO_BIN}" "${ODOO_ARGS[@]}"
+    if [[ "$(whoami)" == "${ODOO_USER}" ]]; then
+        run_cmd "${ODOO_PYTHON}" "${ODOO_BIN}" "${ODOO_ARGS[@]}"
+    else
+        run_cmd sudo -u "${ODOO_USER}" "${ODOO_PYTHON}" "${ODOO_BIN}" "${ODOO_ARGS[@]}"
+    fi
 
     if [[ -n "${CONSULTAPERU_API_TOKEN}" ]] && command -v psql >/dev/null 2>&1; then
         log "   -> [${db}] Guardando parámetro autoclient_ruc.api_token en ir_config_parameter..."
