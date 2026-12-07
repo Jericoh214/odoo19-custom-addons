@@ -1,6 +1,6 @@
 {
     'name': 'Jilanquiri Custom',
-    'version': '1.0',
+    'version': '1.1',
     'summary': 'Adaptación de CRM y Ventas para Jilanquiri SAC',
     'author': 'Jerico',
     'category': 'Sales/CRM',

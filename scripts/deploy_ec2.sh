@@ -675,6 +675,30 @@ for db in "${TARGET_DBS[@]}"; do
         fi
     done
 
+    # Desactivar vistas antiguas en BD que referencien campos legacy eliminados (evita ParseError al validar nuevas vistas)
+    if command -v psql >/dev/null 2>&1; then
+        if [[ "${DRY_RUN}" == "true" ]]; then
+            echo "[DRY-RUN] Desactivar vistas legacy en ${db} (condicion_pago_requerida/tiempo_entrega_dias/etc.)"
+        else
+            DEACT=$(run_psql "${db}" -tAc "
+                UPDATE ir_ui_view
+                SET active = FALSE
+                WHERE model IN ('crm.lead', 'sale.order')
+                  AND active = TRUE
+                  AND (
+                      arch_db::text LIKE '%condicion_pago_requerida%'
+                      OR arch_db::text LIKE '%tiempo_entrega_dias%'
+                      OR arch_db::text LIKE '%requiere_certificado_calidad%'
+                      OR arch_db::text LIKE '%contacto_tecnico%'
+                  )
+                RETURNING id || ':' || name;
+            " 2>/dev/null || true)
+            if [[ -n "${DEACT}" ]]; then
+                log "   -> [${db}] Vistas legacy desactivadas automáticamente: $(echo "${DEACT}" | tr '\n' ' ')"
+            fi
+        fi
+    fi
+
     ODOO_ARGS=(-d "${db}" --stop-after-init --no-http)
     if [[ -n "${EFFECTIVE_ADDONS_PATH}" ]]; then
         ODOO_ARGS=(--addons-path="${EFFECTIVE_ADDONS_PATH}" "${ODOO_ARGS[@]}")
