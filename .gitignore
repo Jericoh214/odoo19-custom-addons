@@ -13,6 +13,9 @@ __pycache__/
 *.conf
 odoo.conf
 *.log
+deploy_ec2.env
+*.env
+!*.env.example
 
 # Archivos de Visual Studio Code
 .vscode/
